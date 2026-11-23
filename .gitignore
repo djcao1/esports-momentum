@@ -2,3 +2,8 @@
 data/*.parquet
 __pycache__/
 out/
+data/vct_*/
+data/all_ids/
+valorant_rounds*.csv
+rounds_pilot.csv
+run_log.txt

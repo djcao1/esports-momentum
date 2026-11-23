@@ -12,8 +12,17 @@ biggest single buy, typical player buy, typical money left). Score difference an
 streaks are left out because they are built from earlier round results (momentum);
 add --with-state to include them anyway.
 
-Every subset is scored with the same 5-fold cross-validation grouped by map as v3, using
-logistic regression. Accuracy, AUC and log loss are averages over the 5 folds.
+Every subset is scored with 5-fold cross-validation grouped by MATCH (so maps of the same
+series never sit on both sides of a split), using logistic regression. Accuracy, AUC and
+log loss are averages over the 5 folds. Subsets are ranked by log loss first: it rewards
+well-calibrated probabilities, which the momentum test depends on.
+
+Changes from the previous version (same as valorant_v4.py):
+  - CV folds grouped by match instead of map (uses a match ID column from full_maps.parquet
+    if there is one, otherwise match date + the two teams)
+  - subsets ranked by log loss (plus AUC and accuracy), fold-to-fold log loss sd reported
+  - chart shows best log loss and best AUC by size
+  - other models (--models) run on the top subsets by log loss
 
 Run:  python logit_v4.py data                  (sizes 4-10, about 3,800 subsets)
       python logit_v4.py data --min 1 --max 10 (also sizes 1-3)
@@ -142,11 +151,41 @@ for m, a, b, wa, wb in zip(res["map_uid"], res["a"], res["b"], res["a_wins"], re
 df["elo_gap"] = [(pre.get((m, c), 1500) - pre.get((m, t), 1500)) / 100
                  for m, c, t in zip(df["map_uid"], df["ct_team"], df["t_team"])]   # per 100 Elo
 
+# Round-share Elo (same as valorant_v4.py): result = share of the map's REGULATION rounds won,
+# update K * 2 * (share - expected), rating saved before the update
+reg_wins = long[long["round_num"] <= 24].groupby(["map_uid", "team"])["win"].sum()
+elo_rs, pre_rs = {}, {}
+for m, a, b in zip(res["map_uid"], res["a"], res["b"]):
+    wa, wb = reg_wins.get((m, a), 0), reg_wins.get((m, b), 0)
+    ra, rb = elo_rs.get(a, 1500.0), elo_rs.get(b, 1500.0)
+    pre_rs[(m, a)], pre_rs[(m, b)] = ra, rb
+    ea = 1 / (1 + 10 ** ((rb - ra) / 400))
+    share = wa / (wa + wb) if wa + wb else 0.5
+    elo_rs[a], elo_rs[b] = ra + 2 * K * (share - ea), rb - 2 * K * (share - ea)
+df["elo_rs_gap"] = [(pre_rs.get((m, c), 1500) - pre_rs.get((m, t), 1500)) / 100
+                    for m, c, t in zip(df["map_uid"], df["ct_team"], df["t_team"])]
+
+# --- Match key for grouping CV folds -----------------------------------------
+# Maps of the same series share teams, form and preparation, so they must stay in the same fold.
+MATCH_COLS = ["match_uid", "match_id", "matchId", "hltv_match_id", "series_uid", "series_id"]
+mid_col = next((c for c in MATCH_COLS if c in maps.columns), None)
+if mid_col is not None:
+    match_of = maps.set_index("map_uid")[mid_col].astype(str)
+    print(f"CV folds grouped by match, using the '{mid_col}' column of full_maps.parquet")
+else:
+    pair = res.set_index("map_uid").apply(lambda r: "|".join(sorted([str(r["a"]), str(r["b"])])), axis=1)
+    date = res.set_index("map_uid")["match_date"].astype(str).str[:10]
+    match_of = date + "|" + pair
+    print("CV folds grouped by match (no match ID column found, so match date + the two teams). "
+          f"Columns in full_maps.parquet: {list(maps.columns)}")
+df["match_key"] = df["map_uid"].map(match_of).fillna(df["map_uid"].astype(str))
+
 # --- Same rounds as v2: non-pistol regulation rounds -------------------------
 df = df[df["round_num"].between(2, 12) | df["round_num"].between(14, 24)].reset_index(drop=True)
 counts = df["buy_matchup"].value_counts()
 df["buy_matchup"] = df["buy_matchup"].where(df["buy_matchup"].map(counts) >= 100, "Rare")
-print(f"{len(df):,} non-pistol regulation rounds from {df['map_uid'].nunique():,} maps\n")
+print(f"{len(df):,} non-pistol regulation rounds from {df['map_uid'].nunique():,} maps "
+      f"in {df['match_key'].nunique():,} matches\n")
 
 # =============================================================================
 # 2. Candidate covariates (each one may stand for several columns)
@@ -160,7 +199,8 @@ CANDIDATES = {
     "kept vs. bought gear": ["kept_gap"],
     "money left":           ["money_gap"],
     "team skill (Elo)":     ["elo_gap"],
-    "round in half":        ["round_in_half"],
+    "Elo (round share)":    ["elo_rs_gap"],
+    "round in half":       ["round_in_half"],
     "biggest single buy":   ["max_buy_gap"],       # new: an AWP or big rifle buy
     "typical player buy":   ["median_buy_gap"],    # new
     "typical money left":   ["median_money_gap"],  # new
@@ -183,9 +223,29 @@ for name, cols_ in CANDIDATES.items():
 X_all = pd.concat(parts, axis=1).fillna(0).values
 y = df["ct_win"].values
 
-# Same 5 folds for every subset; scale with each fold's training rounds only
+# Frozen CS2 control = v4 best subset by log loss (size 8, before round-share Elo was added)
+CONTROL = ["equipment gap", "buy matchup", "map", "armor + helmets", "defuse kits",
+           "kept vs. bought gear", "money left", "team skill (Elo)"]
+
+if "--export" in args:   # frozen design matrix for control_eval.py
+    from control_eval import export_design
+    export_design("cs2", pd.concat(parts, axis=1).fillna(0), col_idx, CONTROL,
+                  {"econ only (no Elo)": [n for n in CONTROL if n != "team skill (Elo)"],
+                   "control + Elo (round share)": CONTROL + ["Elo (round share)"]},
+                  y, df["match_key"], df["map_uid"], df["ct_team"], df["half"], df["round_num"])
+    sys.exit()
+
+if "--oracle" in args:   # ceiling test with every non-state covariate as the control (see oracle.py)
+    from oracle import run_oracle
+    CONTROL = [n for n in NAMES if not n.endswith("*")]
+    t = run_oracle(X_all[:, [i for n in CONTROL for i in col_idx[n]]], y, df["map_uid"], df["ct_team"],
+                   df["half"], df["match_key"], "CS2")
+    t.to_csv(f"{OUT}/cs2_oracle.csv")
+    sys.exit()
+
+# Same 5 folds for every subset, grouped by match; scale with each fold's training rounds only
 FOLDS = []
-for tr, te in GroupKFold(n_splits=5).split(X_all, y, groups=df["map_uid"]):
+for tr, te in GroupKFold(n_splits=5).split(X_all, y, groups=df["match_key"]):
     sc = StandardScaler().fit(X_all[tr])
     FOLDS.append((sc.transform(X_all[tr]), y[tr], sc.transform(X_all[te]), y[te]))
 
@@ -200,7 +260,8 @@ def score(subset):
         acc.append(accuracy_score(yte, p > 0.5)); auc.append(roc_auc_score(yte, p)); ll.append(log_loss(yte, p))
     return {"size": len(subset), "covariates": " + ".join(subset),
             "accuracy": np.mean(acc), "AUC": np.mean(auc), "log loss": np.mean(ll),
-            "accuracy sd": np.std(acc), "_subset": tuple(subset)}   # _subset: exact names, kept for step 6
+            "accuracy sd": np.std(acc), "log loss sd": np.std(ll),
+            "_subset": tuple(subset)}   # _subset: exact names, kept for step 6
 
 
 # =============================================================================
@@ -220,25 +281,27 @@ print(f"done in {time.time() - t0:.0f}s, saved {OUT}/v4_all_subsets.csv\n")
 # 4. Best subset at each size
 # =============================================================================
 pd.set_option("display.width", 250); pd.set_option("display.max_colwidth", 140)
-print(f"Baseline, equipment gap only: accuracy {base['accuracy']:.4f}, AUC {base['AUC']:.4f}, log loss {base['log loss']:.4f}\n")
-for metric, asc in [("accuracy", False), ("AUC", False)]:
+print(f"Baseline, equipment gap only: accuracy {base['accuracy']:.4f}, AUC {base['AUC']:.4f}, "
+      f"log loss {base['log loss']:.4f}\n")
+for metric, asc in [("log loss", True), ("AUC", False), ("accuracy", False)]:
     best = res.sort_values(metric, ascending=asc).groupby("size").head(1).sort_values("size")
     print(f"BEST SUBSET AT EACH SIZE, ranked by {metric}:")
     print(best[["size", "accuracy", "AUC", "log loss", "covariates"]].to_string(index=False, float_format="%.4f"))
     print()
-best_acc = res.sort_values("accuracy", ascending=False).groupby("size").head(1).sort_values("size")
+best_ll = res.sort_values("log loss").groupby("size").head(1).sort_values("size")
 best_auc = res.sort_values("AUC", ascending=False).groupby("size").head(1).sort_values("size")
-best_acc.drop(columns="_subset").to_csv(f"{OUT}/v4_best_by_size.csv", index=False)
+best_ll.drop(columns="_subset").to_csv(f"{OUT}/v4_best_by_size.csv", index=False)
 
-# How often each covariate appears in the top 10 subsets of each size (by accuracy)
-top = res.sort_values("accuracy", ascending=False).groupby("size").head(10)
+# How often each covariate appears in the top 10 subsets of each size (by log loss)
+top = res.sort_values("log loss").groupby("size").head(10)
 freq = pd.DataFrame({n: top.groupby("size")["covariates"].apply(lambda s, n=n: s.str.contains(n, regex=False).sum())
                      for n in NAMES}).T
-print("How many of the top 10 subsets (by accuracy) include each covariate, per size:")
+print("How many of the top 10 subsets (by log loss) include each covariate, per size:")
 print(freq.to_string())
-noise = res["accuracy sd"].mean()
-print(f"\nNote: accuracy varies by about {noise * 100:.1f} points from fold to fold, so differences of a few")
-print("tenths of a point between the best subsets are within noise. Look for the size where the curve flattens.")
+noise_acc, noise_ll = res["accuracy sd"].mean(), res["log loss sd"].mean()
+print(f"\nNote: from fold to fold, accuracy varies by about {noise_acc * 100:.1f} points and log loss by "
+      f"about {noise_ll:.4f}, so differences smaller than that between the best subsets are within noise.")
+print("Look for the size where the curve flattens.")
 
 # =============================================================================
 # 5. Chart: best performance vs number of covariates (diminishing returns)
@@ -248,20 +311,20 @@ try:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.2))
-    a1.plot(best_acc["size"], best_acc["accuracy"] * 100, marker="o", color="#2a78d6", lw=2)
-    a1.axhline(base["accuracy"] * 100, color="#b8b7b1", ls="--", lw=1)
-    b = base["accuracy"] * 100
-    a1.axhspan(b - noise * 100, b + noise * 100, color="#b8b7b1", alpha=0.2, lw=0)
-    a1.set_ylim(b - 1, b + 1)   # +/-1 point, so fold-to-fold noise is visible in scale
-    a1.set_title("Best accuracy at each size", loc="left", fontweight="bold")
-    a1.set_xlabel("Number of covariates"); a1.set_ylabel("Held-out accuracy (%)")
+    a1.plot(best_ll["size"], best_ll["log loss"], marker="o", color="#2a78d6", lw=2)
+    a1.axhline(base["log loss"], color="#b8b7b1", ls="--", lw=1)
+    lo = best_ll["log loss"].min()
+    a1.axhspan(lo - noise_ll, lo + noise_ll, color="#b8b7b1", alpha=0.2, lw=0)
+    a1.set_title("Best log loss at each size (lower is better)", loc="left", fontweight="bold")
+    a1.set_xlabel("Number of covariates"); a1.set_ylabel("Held-out log loss")
     a2.plot(best_auc["size"], best_auc["AUC"], marker="o", color="#eb6834", lw=2)
     a2.axhline(base["AUC"], color="#b8b7b1", ls="--", lw=1)
     a2.set_title("Best AUC at each size", loc="left", fontweight="bold")
     a2.set_xlabel("Number of covariates"); a2.set_ylabel("Held-out AUC")
     for a in (a1, a2):
         a.spines[["top", "right"]].set_visible(False); a.grid(alpha=0.3)
-    fig.text(0.01, 0.01, "Dashed line = equipment gap alone; grey band = typical fold-to-fold accuracy noise. Best of all subsets at each size, 5-fold CV grouped by map.",
+    fig.text(0.01, 0.01, "Dashed line = equipment gap alone; grey band = typical fold-to-fold log loss noise "
+             "around the best value. Best of all subsets at each size, 5-fold CV grouped by match.",
              fontsize=8, color="#52514e")
     fig.tight_layout(rect=(0, 0.04, 1, 1)); fig.savefig(f"{OUT}/v4_best_by_size.png", dpi=200)
     print(f"Saved {OUT}/v4_best_by_size.csv, {OUT}/v4_best_by_size.png")
@@ -272,7 +335,7 @@ except ImportError:
 # 6. Optional: random forest and XGBoost on the best subsets
 #    Logistic regression is fast enough to try every subset; these are not, so by
 #    default they run on the top --top subsets of each size from the search above
-#    (ranked by logistic-regression accuracy, plus the best by AUC).
+#    (ranked by logistic-regression log loss, plus the best by AUC).
 # =============================================================================
 if MODELS:
     from xgboost import XGBClassifier, XGBRFClassifier
@@ -302,7 +365,7 @@ if MODELS:
         chosen = res
     else:
         n = int(TOP)
-        chosen = pd.concat([res.sort_values("accuracy", ascending=False).groupby("size").head(n),
+        chosen = pd.concat([res.sort_values("log loss").groupby("size").head(n),
                             res.sort_values("AUC", ascending=False).groupby("size").head(1)]).drop_duplicates("covariates")
     chosen_subsets = list(chosen["_subset"])   # exact names (some contain " + ", so never split the text)
     models = [m.strip() for m in MODELS.split(",") if m.strip()]
@@ -321,14 +384,18 @@ if MODELS:
     allm = pd.concat([lr, other[["model", "size", "covariates", "accuracy", "AUC", "log loss"]]])
     allm.to_csv(f"{OUT}/v4_models.csv", index=False)
 
-    print("\nBest accuracy at each size, by model (same subsets for every model):")
+    print("\nBest log loss at each size, by model (same subsets for every model; lower is better):")
+    print(allm.sort_values("log loss").groupby(["model", "size"]).head(1)
+          .pivot(index="size", columns="model", values="log loss").to_string(float_format="%.4f"))
+    print("\nBest accuracy at each size, by model:")
     piv = (allm.sort_values("accuracy", ascending=False).groupby(["model", "size"]).head(1)
            .pivot(index="size", columns="model", values="accuracy") * 100)
     print(piv.to_string(float_format=lambda v: f"{v:.2f}%"))
     print("\nBest AUC at each size, by model:")
     print(allm.sort_values("AUC", ascending=False).groupby(["model", "size"]).head(1)
           .pivot(index="size", columns="model", values="AUC").to_string(float_format="%.4f"))
-    print("\nBest subset overall for each model (by accuracy):")
-    print(allm.sort_values("accuracy", ascending=False).groupby("model").head(1)
+    print("\nBest subset overall for each model (by log loss):")
+    print(allm.sort_values("log loss").groupby("model").head(1)
           [["model", "size", "accuracy", "AUC", "log loss", "covariates"]].to_string(index=False, float_format="%.4f"))
     print(f"\nSaved {OUT}/v4_models.csv")
+
