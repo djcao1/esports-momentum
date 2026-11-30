@@ -1,9 +1,9 @@
 """
-oracle.py - how high could accuracy go if the control knew each team's real strength on the day?
+oracle.py - does adding each team's same-map strength improve on the control?
 
 Called by logit_v4.py / valorant_v4.py with --oracle. Not a usable control: these
-models deliberately use information from the same map, so they are UPPER BOUNDS for
-what any pre-map skill feature (Elo, player ratings, odds, ...) could add.
+models deliberately use information from other rounds of the same map.
+They are a diagnostic, NOT an upper bound on what pre-map skill features could add.
 
   control            the control's covariates, 5-fold CV grouped by match (the honest number)
   + team-on-map      plus one strength column per map (+1 when team A defends, -1 when team B
@@ -11,10 +11,13 @@ what any pre-map skill feature (Elo, player ratings, odds, ...) could add.
                      (5-fold CV over rounds, so a round never predicts itself)
   + team-on-side     plus one column per map half: the defending team's strength on that side
                      in that half, again learned from the other rounds of the half
-  in-sample          team-on-side fitted and scored on the same rounds (overfits; loosest bound)
+  in-sample          team-on-side fitted and scored on the same rounds (overfits; says nothing about a limit)
 
-If even "+ team-on-map" barely beats the control, no pre-match skill feature can push
-accuracy much higher, because none can know more than the team's actual form on that map.
+Reading the results: a small gain means little extra team strength can be ESTIMATED from a
+map's own rounds with this penalized model. It does not show that skill features cannot help:
+  - each strength comes from only about 14-18 rounds, so it is a noisy estimate
+  - C = 0.03 was often chosen, the edge of the CS grid, so the penalty is not fully tuned
+  - a legitimate model (tuned XGBoost, no same-map rounds) beat team-on-map on Valorant log loss
 """
 import numpy as np
 import pandas as pd
@@ -30,7 +33,7 @@ CS = [0.03, 0.1, 0.3, 1.0]
 def _metrics(y, p):
     p = np.clip(p, 1e-6, 1 - 1e-6)
     return {"accuracy": accuracy_score(y, p > 0.5), "AUC": roc_auc_score(y, p), "log loss": log_loss(y, p),
-            "implied ceiling E[max(p,1-p)]": np.maximum(p, 1 - p).mean()}
+            "model-implied accuracy E[max(p,1-p)]": np.maximum(p, 1 - p).mean()}
 
 
 def _cv(X, y, splits, C):
@@ -41,7 +44,7 @@ def _cv(X, y, splits, C):
 
 
 def _best_C(X, y, splits):
-    """try a few penalty strengths, keep the best log loss (fine for an upper bound)"""
+    """try a few penalty strengths, keep the best log loss (slightly optimistic: same rounds used to choose and score)"""
     best = None
     for C in CS:
         p = _cv(X, y, splits, C)
@@ -96,10 +99,10 @@ def run_oracle(X_ctrl, y, map_id, def_team, half, match_id, label):
     rows.append({"model": "in-sample, team-on-side (C=10, overfit)", **_metrics(y, p)})
 
     t = pd.DataFrame(rows).set_index("model")
-    print(f"\nORACLE CEILING TEST - {label}: {len(y):,} rounds, {len(m_uniq):,} maps")
-    print("Rows 3-5 use the same map's other rounds, so they are upper bounds, not usable controls.\n")
+    print(f"\nSAME-MAP STRENGTH TEST (oracle) - {label}: {len(y):,} rounds, {len(m_uniq):,} maps")
+    print("Rows 3-5 use rounds of the same map: a diagnostic, not usable controls and not upper bounds.\n")
     out = t.copy()
     out["accuracy"] = (out["accuracy"] * 100).map("{:.2f}%".format)
-    out["implied ceiling E[max(p,1-p)]"] = (out["implied ceiling E[max(p,1-p)]"] * 100).map("{:.2f}%".format)
+    out["model-implied accuracy E[max(p,1-p)]"] = (out["model-implied accuracy E[max(p,1-p)]"] * 100).map("{:.2f}%".format)
     print(out.to_string(float_format="%.4f"))
     return t

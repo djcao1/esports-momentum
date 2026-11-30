@@ -263,7 +263,7 @@ if "--export" in args:   # frozen design matrix for control_eval.py
                   y, match_id, df["map_uid"], df["Team_d"], df["half"], df["rnd"])
     sys.exit()
 
-if "--oracle" in args:   # ceiling test on the frozen control (see oracle.py)
+if "--oracle" in args:   # same-map strength test on the frozen control (see oracle.py)
     from oracle import run_oracle
     t = run_oracle(X_all[:, [i for n in CONTROL for i in col_idx[n]]], y, df["map_uid"], df["Team_d"],
                    df["half"], match_id, "Valorant" + (" 2023+" if RECENT else ""))

@@ -235,9 +235,9 @@ if "--export" in args:   # frozen design matrix for control_eval.py
                   y, df["match_key"], df["map_uid"], df["ct_team"], df["half"], df["round_num"])
     sys.exit()
 
-if "--oracle" in args:   # ceiling test with every non-state covariate as the control (see oracle.py)
+if "--oracle" in args:   # same-map strength test (see oracle.py), on the original 12 covariates
     from oracle import run_oracle
-    CONTROL = [n for n in NAMES if not n.endswith("*")]
+    CONTROL = [n for n in NAMES if not n.endswith("*") and n != "Elo (round share)"]
     t = run_oracle(X_all[:, [i for n in CONTROL for i in col_idx[n]]], y, df["map_uid"], df["ct_team"],
                    df["half"], df["match_key"], "CS2")
     t.to_csv(f"{OUT}/cs2_oracle.csv")
